@@ -70,13 +70,94 @@ class TestUserMutations:
             mock_github_class.return_value = mock_github
 
             mock_github_user_model = MagicMock(spec=GitHubUser)
+            mock_github_user_model.pk = 42
             mock_update_data.return_value = mock_github_user_model
+            mock_user_objects.filter.return_value.exclude.return_value.exists.return_value = False
             mock_user_objects.get_or_create.return_value = (MagicMock(), True)
 
             result = user_mutations.github_auth(info, "valid_token")
             assert isinstance(result, GitHubAuthResult)
             assert result.ok
             assert result.message == "Successfully authenticated with GitHub."
+            mock_user_objects.get_or_create.assert_called_once_with(
+                github_user=mock_github_user_model,
+                defaults={
+                    "email": "user@example.com",
+                    "username": "test_user",
+                },
+            )
+
+    def test_github_auth_existing_user_syncs_renamed_handle(self, user_mutations):
+        """Test existing Nest user is matched by github_user and syncs a renamed handle."""
+        with (
+            patch("apps.nest.api.internal.mutations.user.Github") as mock_github_class,
+            patch("apps.nest.api.internal.mutations.user.User.objects") as mock_user_objects,
+            patch(
+                "apps.nest.api.internal.mutations.user.GithubUser.update_data"
+            ) as mock_update_data,
+            patch("apps.nest.api.internal.mutations.user.login") as mock_login,
+        ):
+            info = mock_info()
+            mock_github = MagicMock()
+            mock_github_user = MagicMock(spec=AuthenticatedUser)
+            mock_github_user.login = "new_handle"
+            mock_github_user.get_emails.return_value = [
+                MagicMock(email="new@example.com", primary=True, verified=True)
+            ]
+            mock_github.get_user.return_value = mock_github_user
+            mock_github_class.return_value = mock_github
+
+            mock_github_user_model = MagicMock(spec=GitHubUser)
+            mock_github_user_model.pk = 10
+            mock_update_data.return_value = mock_github_user_model
+
+            existing_user = MagicMock(pk=100, username="old_handle", email="old@example.com")
+            mock_user_objects.filter.return_value.exclude.return_value.exists.return_value = False
+            mock_user_objects.get_or_create.return_value = (existing_user, False)
+
+            result = user_mutations.github_auth(info, "valid_token")
+            assert result.ok
+            assert existing_user.username == "new_handle"
+            assert existing_user.email == "new@example.com"
+            existing_user.save.assert_called_once_with(update_fields=["email", "username"])
+            mock_login.assert_called_once_with(info.context.request, existing_user)
+
+    def test_github_auth_username_collision_disambiguates_new_user(self, user_mutations):
+        """Test claiming another user's old GitHub login does not match their Nest user."""
+        with (
+            patch("apps.nest.api.internal.mutations.user.Github") as mock_github_class,
+            patch("apps.nest.api.internal.mutations.user.User.objects") as mock_user_objects,
+            patch(
+                "apps.nest.api.internal.mutations.user.GithubUser.update_data"
+            ) as mock_update_data,
+            patch("apps.nest.api.internal.mutations.user.login"),
+        ):
+            info = mock_info()
+            mock_github = MagicMock()
+            mock_github_user = MagicMock(spec=AuthenticatedUser)
+            mock_github_user.login = "victim_old_login"
+            mock_github_user.get_emails.return_value = [
+                MagicMock(email="attacker@example.com", primary=True, verified=True)
+            ]
+            mock_github.get_user.return_value = mock_github_user
+            mock_github_class.return_value = mock_github
+
+            attacker_gh_user = MagicMock(spec=GitHubUser)
+            attacker_gh_user.pk = 99
+            mock_update_data.return_value = attacker_gh_user
+
+            mock_user_objects.filter.return_value.exclude.return_value.exists.return_value = True
+            mock_user_objects.get_or_create.return_value = (MagicMock(), True)
+
+            result = user_mutations.github_auth(info, "attacker_token")
+            assert result.ok
+            mock_user_objects.get_or_create.assert_called_once_with(
+                github_user=attacker_gh_user,
+                defaults={
+                    "email": "attacker@example.com",
+                    "username": "victim_old_login_99",
+                },
+            )
 
     def test_github_auth_no_primary_email(self, user_mutations):
         """Test GitHub auth fails if no primary verified email."""

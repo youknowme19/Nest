@@ -71,13 +71,38 @@ class UserMutations:
                     ok=False,
                 )
 
-            nest_user, _ = User.objects.get_or_create(
+            # Key the Nest user lookup on the immutable github_user foreign key rather than
+            # the mutable GitHub login so username changes cannot cause account takeover.
+            candidate_username = gh_user.login
+            if (
+                User.objects.filter(username=candidate_username)
+                .exclude(github_user=github_user)
+                .exists()
+            ):
+                candidate_username = f"{gh_user.login}_{github_user.pk}"[:150]
+
+            nest_user, created = User.objects.get_or_create(
+                github_user=github_user,
                 defaults={
                     "email": gh_user_email,
-                    "github_user": github_user,
+                    "username": candidate_username,
                 },
-                username=gh_user.login,
             )
+            if not created:
+                update_fields = []
+                if nest_user.email != gh_user_email:
+                    nest_user.email = gh_user_email
+                    update_fields.append("email")
+                if (
+                    nest_user.username != gh_user.login
+                    and not User.objects.filter(username=gh_user.login)
+                    .exclude(pk=nest_user.pk)
+                    .exists()
+                ):
+                    nest_user.username = gh_user.login
+                    update_fields.append("username")
+                if update_fields:
+                    nest_user.save(update_fields=update_fields)
 
             # Log the user in and attach it to a session.
             # https://docs.djangoproject.com/en/5.2/topics/auth/default/#django.contrib.auth.login
