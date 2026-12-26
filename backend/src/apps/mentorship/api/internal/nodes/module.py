@@ -23,6 +23,51 @@ from apps.mentorship.models.task import Task
 MAX_LIMIT = 1000
 
 
+def _get_caller_roles(module: object, info: Info) -> tuple[bool, bool]:
+    """Return admin/mentor and mentee role flags for the current request user.
+
+    Args:
+        module (object): The module node or model instance.
+        info (Info): The Strawberry GraphQL execution info.
+
+    Returns:
+        tuple[bool, bool]: A tuple of (is_admin_or_mentor, is_mentee).
+
+    """
+    user = info.context.request.user
+    is_admin_or_mentor = bool(
+        module.program and (module.program.has_admin(user) or module.has_mentor(user))
+    )
+    is_mentee = bool(module.has_mentee(user))
+    return is_admin_or_mentor, is_mentee
+
+
+def _get_authorized_issue_ids(module: object, info: Info, issue_id: GlobalID) -> list[int]:
+    """Return issue IDs in this module that the caller is authorized to access.
+
+    Args:
+        module (object): The module node or model instance.
+        info (Info): The Strawberry GraphQL execution info.
+        issue_id (GlobalID): The Relay global ID of the target issue.
+
+    Returns:
+        list[int]: Matching issue primary keys visible to the caller.
+
+    """
+    is_admin_or_mentor, is_mentee = _get_caller_roles(module, info)
+    if not is_admin_or_mentor and not is_mentee:
+        return []
+
+    queryset = module.issues.filter(pk=get_issue_pk(issue_id))
+    if is_mentee and not is_admin_or_mentor:
+        github_user = getattr(info.context.request.user, "github_user", None)
+        if github_user is None:
+            return []
+        queryset = queryset.filter(assignees=github_user)
+
+    return list(queryset.values_list("id", flat=True))
+
+
 @strawberry.type
 class ModuleNode:
     """A GraphQL node representing a mentorship module."""
@@ -66,11 +111,9 @@ class ModuleNode:
         return list(User.objects.filter(id__in=mentee_users).order_by("login"))
 
     @strawberry.field
-    def issue_mentees(self, issue_id: GlobalID) -> list[UserNode]:
+    def issue_mentees(self, info: Info, issue_id: GlobalID) -> list[UserNode]:
         """Return mentees assigned to this module's issue identified by its Nest ID."""
-        issue_ids = list(
-            self.issues.filter(pk=get_issue_pk(issue_id)).values_list("id", flat=True)
-        )
+        issue_ids = _get_authorized_issue_ids(self, info, issue_id)
         if not issue_ids:
             return []
 
@@ -219,8 +262,12 @@ class ModuleNode:
         return issues.first()
 
     @strawberry.field
-    def interested_users(self, issue_id: GlobalID) -> list[UserNode]:
+    def interested_users(self, info: Info, issue_id: GlobalID) -> list[UserNode]:
         """Return users interested in this module's issue identified by its Nest ID."""
+        is_admin_or_mentor, _ = _get_caller_roles(self, info)
+        if not is_admin_or_mentor:
+            return []
+
         issue_ids = list(
             self.issues.filter(pk=get_issue_pk(issue_id)).values_list("id", flat=True)
         )
@@ -236,6 +283,10 @@ class ModuleNode:
     @strawberry.field
     def task_deadline(self, info: Info, issue_id: GlobalID) -> datetime | None:
         """Return the deadline for the latest assigned task linked to this module and issue."""
+        issue_ids = _get_authorized_issue_ids(self, info, issue_id)
+        if not issue_ids:
+            return None
+
         mapping = getattr(info.context, "task_deadlines_by_issue", None)
         if mapping is not None:
             return mapping.get(get_issue_pk(issue_id))
@@ -255,6 +306,10 @@ class ModuleNode:
     @strawberry.field
     def task_assigned_at(self, info: Info, issue_id: GlobalID) -> datetime | None:
         """Return the latest assignment time for tasks linked to this module and issue."""
+        issue_ids = _get_authorized_issue_ids(self, info, issue_id)
+        if not issue_ids:
+            return None
+
         mapping = getattr(info.context, "task_assigned_at_by_issue", None)
         if mapping is not None:
             return mapping.get(get_issue_pk(issue_id))

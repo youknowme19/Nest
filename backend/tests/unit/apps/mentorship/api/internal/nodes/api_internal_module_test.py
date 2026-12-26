@@ -58,7 +58,8 @@ class FakeModuleNode:
         return _call_module_resolver(self, "mentees")
 
     def mock_issue_mentees(self, issue_id: GlobalID):
-        return _call_module_resolver(self, "issue_mentees", issue_id=issue_id)
+        info = MagicMock()
+        return _call_module_resolver(self, "issue_mentees", info, issue_id=issue_id)
 
     def mock_project_name(self):
         return _call_module_resolver(self, "project_name")
@@ -84,7 +85,8 @@ class FakeModuleNode:
         return _call_module_resolver(self, "issue_by_id", info, issue_id=issue_id)
 
     def mock_interested_users(self, issue_id: GlobalID):
-        return _call_module_resolver(self, "interested_users", issue_id=issue_id)
+        info = MagicMock()
+        return _call_module_resolver(self, "interested_users", info, issue_id=issue_id)
 
     def mock_task_deadline(self, issue_id: GlobalID):
         info = MagicMock()
@@ -395,6 +397,62 @@ class TestModuleNodeResolvers:
             mock_module_node, "task_assigned_at", info, issue_id=GlobalID("IssueNode", "202")
         )
         assert assigned_at is None
+
+    def test_module_node_issue_resolvers_unauthorized(self, mock_module_node):
+        """Test issue_mentees, interested_users, task_deadline, and task_assigned_at deny unauthorized callers."""
+        mock_module_node.program.has_admin.return_value = False
+        mock_module_node.has_mentor.return_value = False
+        mock_module_node.has_mentee.return_value = False
+
+        issue_id = GlobalID("IssueNode", "101")
+        info = MagicMock()
+        info.context.task_deadlines_by_issue = {101: datetime(2025, 10, 26, tzinfo=UTC)}
+        info.context.task_assigned_at_by_issue = {101: datetime(2025, 9, 15, tzinfo=UTC)}
+
+        assert _call_module_resolver(mock_module_node, "issue_mentees", info, issue_id=issue_id) == []
+        assert (
+            _call_module_resolver(mock_module_node, "interested_users", info, issue_id=issue_id)
+            == []
+        )
+        assert _call_module_resolver(mock_module_node, "task_deadline", info, issue_id=issue_id) is None
+        assert (
+            _call_module_resolver(mock_module_node, "task_assigned_at", info, issue_id=issue_id)
+            is None
+        )
+
+    def test_module_node_interested_users_denied_for_mentee(self, mock_module_node):
+        """Test interested_users is restricted to admins and mentors, not mentees."""
+        mock_module_node.program.has_admin.return_value = False
+        mock_module_node.has_mentor.return_value = False
+        mock_module_node.has_mentee.return_value = True
+
+        info = MagicMock()
+        assert (
+            _call_module_resolver(
+                mock_module_node, "interested_users", info, issue_id=GlobalID("IssueNode", "101")
+            )
+            == []
+        )
+
+    def test_module_node_mentee_restricted_to_assigned_issues(self, mock_module_node):
+        """Test mentee callers only access issue_mentees and task metadata for assigned issues."""
+        mock_module_node.program.has_admin.return_value = False
+        mock_module_node.has_mentor.return_value = False
+        mock_module_node.has_mentee.return_value = True
+        mock_module_node.issues.filter.return_value.filter.return_value.values_list.return_value = []
+
+        info = MagicMock()
+        info.context.request.user.github_user = MagicMock()
+        info.context.task_deadlines_by_issue = {101: datetime(2025, 10, 26, tzinfo=UTC)}
+        info.context.task_assigned_at_by_issue = {101: datetime(2025, 9, 15, tzinfo=UTC)}
+        issue_id = GlobalID("IssueNode", "101")
+
+        assert _call_module_resolver(mock_module_node, "issue_mentees", info, issue_id=issue_id) == []
+        assert _call_module_resolver(mock_module_node, "task_deadline", info, issue_id=issue_id) is None
+        assert (
+            _call_module_resolver(mock_module_node, "task_assigned_at", info, issue_id=issue_id)
+            is None
+        )
 
     def test_module_node_issues_invalid_limit(self, mock_module_node):
         """Test the issues resolver returns [] when limit is invalid."""
