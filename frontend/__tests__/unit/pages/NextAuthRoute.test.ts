@@ -1,6 +1,7 @@
 import type { AuthOptions } from 'next-auth'
 import NextAuth from 'next-auth'
 import { apolloClient } from 'server/apolloClient'
+import { SyncDjangoSessionDocument } from 'types/__generated__/authQueries.generated'
 import { IsChapterLeaderDocument } from 'types/__generated__/chapterQueries.generated'
 import {
   IsAdminDocument,
@@ -21,7 +22,7 @@ jest.mock('next-auth/providers/github', () => ({
 }))
 
 jest.mock('server/apolloClient', () => ({
-  apolloClient: { query: jest.fn() },
+  apolloClient: { query: jest.fn(), mutate: jest.fn() },
 }))
 
 jest.mock('utils/env.server', () => ({
@@ -34,6 +35,7 @@ type JwtCallback = NonNullable<NonNullable<AuthOptions['callbacks']>['jwt']>
 type JwtParams = Parameters<JwtCallback>[0]
 
 const mockQuery = apolloClient.query as jest.Mock
+const mockMutate = apolloClient.mutate as jest.Mock
 const authOptions = (NextAuth as unknown as jest.Mock).mock.calls[0][0] as AuthOptions
 const jwt = authOptions.callbacks!.jwt! as (params: Partial<JwtParams>) => ReturnType<JwtCallback>
 
@@ -248,5 +250,74 @@ describe('NextAuth route jwt callback', () => {
 
     expect(token.isChapterLeader).toBe(false)
     expect(mockQuery).not.toHaveBeenCalled()
+  })
+
+  it('ignores client-supplied isOwaspStaff on update and verifies server-side', async () => {
+    mockMutate.mockResolvedValue({
+      data: { githubAuth: { ok: true, user: { id: '1', isOwaspStaff: false } } },
+    })
+
+    const token = await jwt({
+      token: {
+        accessToken: 'gh-token',
+        login: 'nonstaff',
+        isAdmin: false,
+        isChapterLeader: false,
+      },
+      trigger: 'update',
+      session: { user: { isOwaspStaff: true }, expires: '2099-01-01' },
+    })
+
+    expect(token.isOwaspStaff).toBe(false)
+    expect(mockMutate).toHaveBeenCalledWith(
+      expect.objectContaining({
+        mutation: SyncDjangoSessionDocument,
+        variables: { accessToken: 'gh-token' },
+        fetchPolicy: 'no-cache',
+      })
+    )
+  })
+
+  it('sets isOwaspStaff=true on update only when backend verifies staff status', async () => {
+    mockMutate.mockResolvedValue({
+      data: { githubAuth: { ok: true, user: { id: '1', isOwaspStaff: true } } },
+    })
+
+    const token = await jwt({
+      token: {
+        accessToken: 'staff-token',
+        login: 'staffuser',
+        isAdmin: false,
+        isChapterLeader: false,
+      },
+      trigger: 'update',
+      session: { user: { isOwaspStaff: false }, expires: '2099-01-01' },
+    })
+
+    expect(token.isOwaspStaff).toBe(true)
+  })
+
+  it('sets isOwaspStaff=false on update when accessToken is missing or backend fails', async () => {
+    const noToken = await jwt({
+      token: { login: 'nonstaff', isAdmin: false, isChapterLeader: false },
+      trigger: 'update',
+      session: { user: { isOwaspStaff: true }, expires: '2099-01-01' },
+    })
+    expect(noToken.isOwaspStaff).toBe(false)
+    expect(mockMutate).not.toHaveBeenCalled()
+
+    mockMutate.mockRejectedValue(new Error('Backend unavailable'))
+    const failedToken = await jwt({
+      token: {
+        accessToken: 'gh-token',
+        login: 'nonstaff',
+        isAdmin: false,
+        isChapterLeader: false,
+      },
+      trigger: 'update',
+      session: { user: { isOwaspStaff: true }, expires: '2099-01-01' },
+    })
+    expect(failedToken.isOwaspStaff).toBe(false)
+    expect(warnSpy).toHaveBeenCalledWith('Failed to verify OWASP staff status:', expect.any(Error))
   })
 })

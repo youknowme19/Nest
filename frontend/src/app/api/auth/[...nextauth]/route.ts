@@ -2,6 +2,7 @@ import type { TypedDocumentNode } from '@graphql-typed-document-node/core'
 import NextAuth, { type AuthOptions } from 'next-auth'
 import GitHubProvider from 'next-auth/providers/github'
 import { apolloClient } from 'server/apolloClient'
+import { SyncDjangoSessionDocument } from 'types/__generated__/authQueries.generated'
 import { IsChapterLeaderDocument } from 'types/__generated__/chapterQueries.generated'
 import {
   IsAdminDocument,
@@ -65,6 +66,22 @@ const checkIfMentor = (login: string) =>
 const checkIfMentee = (login: string) =>
   checkRole(IsMenteeDocument, login, (data) => data?.isMentee ?? false, 'mentee')
 
+async function checkIfOwaspStaff(accessToken: string): Promise<boolean> {
+  try {
+    const client = await apolloClient
+    const { data } = await client.mutate({
+      mutation: SyncDjangoSessionDocument,
+      variables: { accessToken },
+      fetchPolicy: 'no-cache',
+    })
+    return data?.githubAuth?.ok ? Boolean(data.githubAuth.user?.isOwaspStaff) : false
+  } catch (err) {
+    // eslint-disable-next-line no-console
+    console.warn('Failed to verify OWASP staff status:', err)
+    return false
+  }
+}
+
 const providers = []
 
 if (IS_GITHUB_AUTH_ENABLED) {
@@ -95,7 +112,7 @@ const authOptions: AuthOptions = {
       return Boolean(account?.provider === 'github' && account.access_token)
     },
 
-    async jwt({ token, account, profile, trigger, session }) {
+    async jwt({ token, account, profile, trigger }) {
       if (account?.access_token) {
         token.accessToken = account.access_token
       }
@@ -161,9 +178,12 @@ const authOptions: AuthOptions = {
         }
       }
 
-      if (trigger === 'update' && session) {
-        const extSession = session as ExtendedSession
-        token.isOwaspStaff = extSession.user?.isOwaspStaff || false
+      if (trigger === 'update') {
+        // Verify staff status server-side rather than trusting client-supplied session payloads.
+        token.isOwaspStaff =
+          typeof token.accessToken === 'string' && token.accessToken
+            ? await checkIfOwaspStaff(token.accessToken)
+            : false
       }
       return token
     },
